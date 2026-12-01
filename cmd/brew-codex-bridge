@@ -1,0 +1,187 @@
+#!/bin/bash
+# Install, upgrade, or remove Codex Bridge and its per-user service.
+set -euo pipefail
+
+BREW="${HOMEBREW_BREW_FILE:-brew}"
+TAP=danielebogo/tap
+CASK="$TAP/codex-bridge"
+REPO=danielebogo/codexbridge
+APP="/Applications/Codex Bridge.app"
+SCRIPTS="$APP/Contents/Resources/bridge/scripts"
+NODE="$APP/Contents/Helpers/node"
+LABEL=com.codex-claude-bridge
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+JOB="gui/$(id -u)/$LABEL"
+LAUNCHER="$HOME/.local/bin/codexbridge"
+CODEX_CONFIG="$HOME/.codex/config.toml"
+
+# Keep the cask metadata fixed between verifying the ZIP and using Brew's cache.
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_AUTOREMOVE=1
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+fetch_archive() (
+  metadata="$("$BREW" info --cask --json=v2 "$CASK")"
+  asset="$(printf '%s' "$metadata" | plutil -extract casks.0.url raw -o - -)"
+  checksum="$(printf '%s' "$metadata" | plutil -extract casks.0.sha256 raw -o - -)"
+  prefix="https://api.github.com/repos/$REPO/releases/assets/"
+  asset_id="${asset#"$prefix"}"
+  [[ "$asset" == "$prefix"* && "$asset_id" =~ ^[1-9][0-9]*$ ]] || die "The cask has an unexpected asset URL."
+  [[ "$checksum" =~ ^[0-9a-f]{64}$ ]] || die "The cask has an invalid checksum."
+
+  cached_archive="$("$BREW" --cache --cask "$CASK")"
+  if [ -f "$cached_archive" ] && [ "$(shasum -a 256 "$cached_archive" | cut -d ' ' -f1)" = "$checksum" ]; then
+    return 0
+  fi
+  command -v gh >/dev/null || die "Install the GitHub CLI and sign in with gh auth login."
+  mkdir -p "$(dirname "$cached_archive")"
+  temporary_archive="$(mktemp "$(dirname "$cached_archive")/.codex-bridge.XXXXXXXX")"
+  trap 'rm -f "$temporary_archive"' EXIT
+  printf 'Downloading the private Codex Bridge archive with gh.\n'
+  gh api --hostname github.com -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$asset_id" > "$temporary_archive" ||
+    die "Could not download the private release. Check gh auth status and repository access."
+  [ "$(shasum -a 256 "$temporary_archive" | cut -d ' ' -f1)" = "$checksum" ] ||
+    die "The downloaded archive did not match the cask's SHA-256."
+  mv -f "$temporary_archive" "$cached_archive"
+)
+
+owns_agent() {
+  [ -f "$PLIST" ] || return 1
+  [ "$(plutil -extract ProgramArguments.1 raw -o - "$PLIST")" = "$APP/Contents/Resources/bridge/src/server.js" ]
+}
+
+installed() {
+  local metadata
+  metadata="$("$BREW" info --cask --json=v2 "$CASK")" || die "Could not read the Homebrew cask."
+  printf '%s' "$metadata" | plutil -extract casks.0.installed raw -expect string -o /dev/null - 2>/dev/null
+}
+
+require_idle_codex() {
+  local check=0
+  if ! launchctl print "$JOB" >/dev/null 2>&1; then return 0; fi
+  pgrep -x Codex >/dev/null || check=$?
+  case "$check" in
+    0) die "Finish active turns and quit Codex before changing its bridge service." ;;
+    1) return 0 ;;
+    *) die "Could not check whether Codex is open." ;;
+  esac
+}
+
+upgrade_bridge() (
+  if ! owns_agent; then
+    "$BREW" upgrade --cask --greedy-auto-updates --appdir="$(dirname "$APP")" "$CASK"
+    return
+  fi
+  require_idle_codex
+  [ -x "$NODE" ] && [ -r "$SCRIPTS/launch-agent.sh" ] || die "The installed bridge bundle is incomplete."
+  source "$SCRIPTS/launch-agent.sh"
+  backup="$(mktemp -d "${TMPDIR:-/tmp}/codex-bridge-upgrade.XXXXXXXX")"
+  restart_needed=no
+
+  restore_service() {
+    result="$?"
+    trap - EXIT
+    if [ -f "$backup/agent.plist" ]; then
+      if [ -e "$PLIST" ] || ! mv "$backup/agent.plist" "$PLIST"; then
+        die "Could not restore the LaunchAgent. Its copy is in $backup."
+      fi
+    fi
+    rmdir "$backup"
+    if [ "$restart_needed" = yes ] && ! /bin/bash "$SCRIPTS/restart.sh"; then
+      die "Could not restart the bridge. Check its log before reopening Codex."
+    fi
+    exit "$result"
+  }
+
+  trap restore_service EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if launchctl print "$JOB" >/dev/null 2>&1; then
+    unload_agent "$JOB" || die "Could not stop the bridge service."
+    restart_needed=yes
+  fi
+  mv "$PLIST" "$backup/agent.plist"
+  "$BREW" upgrade --cask --greedy-auto-updates --appdir="$(dirname "$APP")" "$CASK"
+)
+
+remove_bridge() (
+  require_idle_codex
+  [ -x "$NODE" ] && [ -r "$SCRIPTS/uninstall.sh" ] || die "The installed bridge bundle is incomplete."
+  source "$SCRIPTS/launch-agent.sh"
+  backup="$(mktemp -d "${TMPDIR:-/tmp}/codex-bridge-uninstall.XXXXXXXX")"
+  cp -p "$PLIST" "$backup/agent.plist"
+  loaded=no
+  if launchctl print "$JOB" >/dev/null 2>&1; then loaded=yes; fi
+  unload_agent "$JOB" || die "Could not stop the bridge service. LaunchAgent copy: $backup"
+
+  if PATH="$(dirname "$NODE"):$PATH" /bin/bash "$SCRIPTS/uninstall.sh" &&
+     { [ ! -f "$CODEX_CONFIG" ] || ! grep -q '# codex-claude-bridge' "$CODEX_CONFIG"; }; then
+    rm "$backup/agent.plist"
+    rmdir "$backup"
+    return
+  fi
+
+  if [ ! -e "$PLIST" ]; then
+    cp -p "$backup/agent.plist" "$PLIST" ||
+      die "Could not restore the LaunchAgent. Its copy is in $backup."
+  fi
+  rm "$backup/agent.plist"
+  rmdir "$backup"
+  if [ "$loaded" = yes ] && ! /bin/bash "$SCRIPTS/restart.sh"; then
+    die "Uninstall failed and the bridge could not restart. The app was retained."
+  fi
+  die "Could not remove the bridge configuration. The app was retained."
+)
+
+case "${1:-}" in
+  install)
+    [ "$#" -eq 1 ] || die "Usage: brew codex-bridge install"
+    if installed; then
+      printf 'Codex Bridge is already managed by Homebrew.\n'
+      exit 0
+    fi
+    fetch_archive
+    if [ -d "$APP" ]; then
+      "$BREW" install --cask --appdir="$(dirname "$APP")" --adopt "$CASK"
+    else
+      "$BREW" install --cask --appdir="$(dirname "$APP")" "$CASK"
+    fi
+    ;;
+  upgrade)
+    [ "$#" -eq 1 ] || die "Usage: brew codex-bridge upgrade"
+    installed || die "First register the app with brew codex-bridge install."
+    git -C "$("$BREW" --repository "$TAP")" pull --ff-only --quiet
+    outdated_status=0
+    outdated="$("$BREW" outdated --cask --greedy-auto-updates --json=v2 "$CASK")" || outdated_status=$?
+    case "$outdated_status" in
+      0)
+        printf 'Codex Bridge is up to date.\n'
+        exit 0
+        ;;
+      1)
+        printf '%s' "$outdated" | plutil -extract casks.0 json -o /dev/null - ||
+          die "Could not check for a Codex Bridge update."
+        ;;
+      *) die "Could not check for a Codex Bridge update." ;;
+    esac
+    fetch_archive
+    upgrade_bridge
+    ;;
+  uninstall)
+    [ "$#" -eq 1 ] || die "Usage: brew codex-bridge uninstall"
+    installed || die "Codex Bridge is not managed by Homebrew."
+    if owns_agent; then remove_bridge; fi
+    "$BREW" uninstall --cask "$CASK"
+    if [ -f "$LAUNCHER" ] && [ ! -L "$LAUNCHER" ] &&
+       grep -q '^# Managed by codexbridge\.$' "$LAUNCHER" &&
+       grep -Fq "$SCRIPTS/codexbridge.js" "$LAUNCHER"; then
+      rm "$LAUNCHER"
+    fi
+    ;;
+  -h|--help|help)
+    printf 'Usage: brew codex-bridge {install|upgrade|uninstall}\n'
+    ;;
+  *)
+    die "Usage: brew codex-bridge {install|upgrade|uninstall}"
+    ;;
+esac
