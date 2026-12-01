@@ -2,7 +2,7 @@ cask "codex-bridge" do
   version "0.1.9"
   sha256 "e9a7014f9ae28a901afe5665d3a1d61a829f7dda7c8c9ef98d65d4e65cbfc49f"
 
-  url "https://api.github.com/repos/danielebogo/codexbridge/releases/assets/800012649"
+  url "https://github.com/danielebogo/codexbridge/releases/download/v#{version}/Codex.Bridge-#{version}-arm64.zip"
   name "Codex Bridge"
   desc "Use Claude Code and Grok models from Codex"
   homepage "https://github.com/danielebogo/codexbridge"

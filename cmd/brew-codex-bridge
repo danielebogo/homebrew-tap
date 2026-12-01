@@ -5,7 +5,6 @@ set -euo pipefail
 BREW="${HOMEBREW_BREW_FILE:-brew}"
 TAP=danielebogo/tap
 CASK="$TAP/codex-bridge"
-REPO=danielebogo/codexbridge
 APP="/Applications/Codex Bridge.app"
 SCRIPTS="$APP/Contents/Resources/bridge/scripts"
 NODE="$APP/Contents/Helpers/node"
@@ -15,35 +14,10 @@ JOB="gui/$(id -u)/$LABEL"
 LAUNCHER="$HOME/.local/bin/codexbridge"
 CODEX_CONFIG="$HOME/.codex/config.toml"
 
-# Keep the cask metadata fixed between verifying the ZIP and using Brew's cache.
+# Let upgrade refresh this tap explicitly and keep cleanup scoped to this cask.
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_AUTOREMOVE=1
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-
-fetch_archive() (
-  metadata="$("$BREW" info --cask --json=v2 "$CASK")"
-  asset="$(printf '%s' "$metadata" | plutil -extract casks.0.url raw -o - -)"
-  checksum="$(printf '%s' "$metadata" | plutil -extract casks.0.sha256 raw -o - -)"
-  prefix="https://api.github.com/repos/$REPO/releases/assets/"
-  asset_id="${asset#"$prefix"}"
-  [[ "$asset" == "$prefix"* && "$asset_id" =~ ^[1-9][0-9]*$ ]] || die "The cask has an unexpected asset URL."
-  [[ "$checksum" =~ ^[0-9a-f]{64}$ ]] || die "The cask has an invalid checksum."
-
-  cached_archive="$("$BREW" --cache --cask "$CASK")"
-  if [ -f "$cached_archive" ] && [ "$(shasum -a 256 "$cached_archive" | cut -d ' ' -f1)" = "$checksum" ]; then
-    return 0
-  fi
-  command -v gh >/dev/null || die "Install the GitHub CLI and sign in with gh auth login."
-  mkdir -p "$(dirname "$cached_archive")"
-  temporary_archive="$(mktemp "$(dirname "$cached_archive")/.codex-bridge.XXXXXXXX")"
-  trap 'rm -f "$temporary_archive"' EXIT
-  printf 'Downloading the private Codex Bridge archive with gh.\n'
-  gh api --hostname github.com -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$asset_id" > "$temporary_archive" ||
-    die "Could not download the private release. Check gh auth status and repository access."
-  [ "$(shasum -a 256 "$temporary_archive" | cut -d ' ' -f1)" = "$checksum" ] ||
-    die "The downloaded archive did not match the cask's SHA-256."
-  mv -f "$temporary_archive" "$cached_archive"
-)
 
 owns_agent() {
   [ -f "$PLIST" ] || return 1
@@ -140,7 +114,6 @@ case "${1:-}" in
       printf 'Codex Bridge is already managed by Homebrew.\n'
       exit 0
     fi
-    fetch_archive
     if [ -d "$APP" ]; then
       "$BREW" install --cask --appdir="$(dirname "$APP")" --adopt "$CASK"
     else
@@ -164,7 +137,7 @@ case "${1:-}" in
         ;;
       *) die "Could not check for a Codex Bridge update." ;;
     esac
-    fetch_archive
+    "$BREW" fetch --cask "$CASK"
     upgrade_bridge
     ;;
   uninstall)
