@@ -1,6 +1,6 @@
 cask "codex-bridge" do
-  version "0.1.22"
-  sha256 "e890c2954340249a9a85e456874f99fda8baf6ea66f363b2c22c8c7054b6f5d6"
+  version "0.1.23"
+  sha256 "f4f7990d399215d486f43e2fbcf165db719f556c59f591681bd884a9a0ec687c"
 
   url "https://github.com/danielebogo/codexbridge/releases/download/v#{version}/Codex.Bridge-#{version}-arm64.zip"
   name "Codex Bridge"
